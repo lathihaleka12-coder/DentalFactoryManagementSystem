@@ -3,14 +3,16 @@ from flask import Flask, render_template, request, redirect, session, send_file
 from werkzeug.security import generate_password_hash, check_password_hash
 from functools import wraps
 from datetime import timedelta
-import sqlite3
 import os
 import secrets
+import psycopg2
+from psycopg2 import IntegrityError, Error
 from openpyxl import Workbook
 from io import BytesIO
 from reportlab.lib.pagesizes import A4
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
 from reportlab.lib.styles import getSampleStyleSheet
+
 
 app = Flask(__name__)
 
@@ -23,21 +25,54 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=timedelta(minutes=30)
 )
 
-DATABASE = os.path.join(app.root_path, "database", "dental.db")
+DATABASE_URL = os.environ.get("DATABASE_URL")
+
+
+# DATABASE CONNECTION
+
+class Database:
+    def __init__(self):
+        if not DATABASE_URL:
+            raise RuntimeError(
+                "DATABASE_URL environment variable is missing."
+            )
+
+        self.connection = psycopg2.connect(
+            DATABASE_URL,
+            sslmode="require"
+        )
+
+    def execute(self, query, params=()):
+        cursor = self.connection.cursor()
+        query = query.replace("?", "%s")
+        cursor.execute(query, params)
+        return cursor
+
+    def executemany(self, query, params):
+        cursor = self.connection.cursor()
+        query = query.replace("?", "%s")
+        cursor.executemany(query, params)
+        return cursor
+
+    def commit(self):
+        self.connection.commit()
+
+    def close(self):
+        self.connection.close()
 
 
 def get_db():
-    conn = sqlite3.connect(DATABASE)
-    return conn
+    return Database()
 
+
+# DATABASE TABLE CREATION
 
 def init_db():
-    os.makedirs(os.path.dirname(DATABASE), exist_ok=True)
     conn = get_db()
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id BIGSERIAL PRIMARY KEY,
             username TEXT UNIQUE NOT NULL,
             password_hash TEXT NOT NULL
         )
@@ -45,7 +80,7 @@ def init_db():
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS patients (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id BIGSERIAL PRIMARY KEY,
             name TEXT NOT NULL,
             phone TEXT NOT NULL,
             address TEXT NOT NULL
@@ -54,7 +89,7 @@ def init_db():
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS dentists (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id BIGSERIAL PRIMARY KEY,
             name TEXT NOT NULL,
             specialization TEXT NOT NULL,
             phone TEXT NOT NULL,
@@ -64,7 +99,7 @@ def init_db():
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS jobs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id BIGSERIAL PRIMARY KEY,
             patient_name TEXT NOT NULL,
             dentist_name TEXT NOT NULL,
             job_type TEXT NOT NULL,
@@ -76,8 +111,8 @@ def init_db():
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS productions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            job_id INTEGER NOT NULL,
+            id BIGSERIAL PRIMARY KEY,
+            job_id BIGINT NOT NULL,
             technician TEXT NOT NULL,
             stage TEXT NOT NULL,
             start_date TEXT NOT NULL,
@@ -85,23 +120,17 @@ def init_db():
         )
     """)
 
-    production_columns = [
-        column[1] for column in
-        conn.execute("PRAGMA table_info(productions)").fetchall()
-    ]
-
-    if "status" not in production_columns:
-        conn.execute("""
-            ALTER TABLE productions
-            ADD COLUMN status TEXT NOT NULL DEFAULT 'Pending'
-        """)
+    conn.execute("""
+        ALTER TABLE productions
+        ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'Pending'
+    """)
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS bills (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            job_id INTEGER NOT NULL,
+            id BIGSERIAL PRIMARY KEY,
+            job_id BIGINT NOT NULL,
             patient_name TEXT NOT NULL,
-            amount REAL NOT NULL,
+            amount DOUBLE PRECISION NOT NULL,
             bill_date TEXT NOT NULL,
             payment_method TEXT NOT NULL,
             payment_status TEXT NOT NULL
@@ -123,16 +152,16 @@ def init_db():
     ]
 
     conn.executemany("""
-        INSERT OR IGNORE INTO settings
-        (setting_name, setting_value)
+        INSERT INTO settings (setting_name, setting_value)
         VALUES (?, ?)
+        ON CONFLICT (setting_name) DO NOTHING
     """, default_settings)
 
     conn.commit()
     conn.close()
 
 
-# ADMIN AUTHENTICATION
+# LOGIN AUTHENTICATION
 
 def login_required(view):
     @wraps(view)
@@ -140,15 +169,18 @@ def login_required(view):
         if "user_id" not in session:
             return redirect("/login")
         return view(*args, **kwargs)
+
     return wrapped_view
 
 
 @app.route("/setup-admin", methods=["GET", "POST"])
 def setup_admin():
     conn = get_db()
+
     admin_exists = conn.execute(
         "SELECT id FROM users LIMIT 1"
     ).fetchone()
+
     conn.close()
 
     if admin_exists:
@@ -163,22 +195,30 @@ def setup_admin():
 
         if not username or not password:
             error = "Please enter a username and password."
+
         elif len(password) < 8:
             error = "Password must contain at least 8 characters."
+
         elif password != confirm_password:
             error = "Passwords do not match."
+
         else:
             conn = get_db()
 
             try:
                 conn.execute(
-                    "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                    """
+                    INSERT INTO users (username, password_hash)
+                    VALUES (?, ?)
+                    """,
                     (username, generate_password_hash(password))
                 )
+
                 conn.commit()
                 return redirect("/login")
 
-            except sqlite3.IntegrityError:
+            except IntegrityError:
+                conn.connection.rollback()
                 error = "That username already exists."
 
             finally:
@@ -201,7 +241,11 @@ def login():
         conn = get_db()
 
         user = conn.execute(
-            "SELECT id, username, password_hash FROM users WHERE username = ?",
+            """
+            SELECT id, username, password_hash
+            FROM users
+            WHERE username = ?
+            """,
             (username,)
         ).fetchone()
 
@@ -254,7 +298,7 @@ def home():
 
     todays_production = conn.execute("""
         SELECT COUNT(*) FROM productions
-        WHERE start_date = date('now', 'localtime')
+        WHERE start_date = CURRENT_DATE::text
     """).fetchone()[0]
 
     total_production = conn.execute(
@@ -278,7 +322,7 @@ def home():
     overdue_jobs = conn.execute("""
         SELECT patient_name, job_type, due_date
         FROM jobs
-        WHERE due_date < date('now', 'localtime')
+        WHERE due_date < CURRENT_DATE::text
         AND status != 'Completed'
     """).fetchall()
 
@@ -339,10 +383,15 @@ def patients():
 
         if name and phone and address:
             conn = get_db()
+
             conn.execute(
-                "INSERT INTO patients (name, phone, address) VALUES (?, ?, ?)",
+                """
+                INSERT INTO patients (name, phone, address)
+                VALUES (?, ?, ?)
+                """,
                 (name, phone, address)
             )
+
             conn.commit()
             conn.close()
 
@@ -354,12 +403,13 @@ def patients():
     if search_query:
         patient_list = conn.execute("""
             SELECT * FROM patients
-            WHERE name LIKE ? OR phone LIKE ?
+            WHERE name ILIKE ? OR phone ILIKE ?
             ORDER BY id DESC
         """, (
             f"%{search_query}%",
             f"%{search_query}%"
         )).fetchall()
+
     else:
         patient_list = conn.execute(
             "SELECT * FROM patients ORDER BY id DESC"
@@ -386,16 +436,22 @@ def edit_patient(id):
 
         if name and phone and address:
             conn.execute(
-                "UPDATE patients SET name=?, phone=?, address=? WHERE id=?",
+                """
+                UPDATE patients
+                SET name=?, phone=?, address=?
+                WHERE id=?
+                """,
                 (name, phone, address, id)
             )
+
             conn.commit()
 
         conn.close()
         return redirect("/patients")
 
     patient = conn.execute(
-        "SELECT * FROM patients WHERE id=?", (id,)
+        "SELECT * FROM patients WHERE id=?",
+        (id,)
     ).fetchone()
 
     conn.close()
@@ -410,9 +466,15 @@ def edit_patient(id):
 @login_required
 def delete_patient(id):
     conn = get_db()
-    conn.execute("DELETE FROM patients WHERE id=?", (id,))
+
+    conn.execute(
+        "DELETE FROM patients WHERE id=?",
+        (id,)
+    )
+
     conn.commit()
     conn.close()
+
     return redirect("/patients")
 
 
@@ -429,11 +491,13 @@ def dentists():
 
         if name and specialization and phone and email:
             conn = get_db()
+
             conn.execute("""
                 INSERT INTO dentists
                 (name, specialization, phone, email)
                 VALUES (?, ?, ?, ?)
             """, (name, specialization, phone, email))
+
             conn.commit()
             conn.close()
 
@@ -445,15 +509,16 @@ def dentists():
     if search_query:
         dentist_list = conn.execute("""
             SELECT * FROM dentists
-            WHERE name LIKE ?
-            OR specialization LIKE ?
-            OR phone LIKE ?
+            WHERE name ILIKE ?
+            OR specialization ILIKE ?
+            OR phone ILIKE ?
             ORDER BY id DESC
         """, (
             f"%{search_query}%",
             f"%{search_query}%",
             f"%{search_query}%"
         )).fetchall()
+
     else:
         dentist_list = conn.execute(
             "SELECT * FROM dentists ORDER BY id DESC"
@@ -485,13 +550,15 @@ def edit_dentist(id):
                 SET name=?, specialization=?, phone=?, email=?
                 WHERE id=?
             """, (name, specialization, phone, email, id))
+
             conn.commit()
 
         conn.close()
         return redirect("/dentists")
 
     dentist = conn.execute(
-        "SELECT * FROM dentists WHERE id=?", (id,)
+        "SELECT * FROM dentists WHERE id=?",
+        (id,)
     ).fetchone()
 
     conn.close()
@@ -506,9 +573,15 @@ def edit_dentist(id):
 @login_required
 def delete_dentist(id):
     conn = get_db()
-    conn.execute("DELETE FROM dentists WHERE id=?", (id,))
+
+    conn.execute(
+        "DELETE FROM dentists WHERE id=?",
+        (id,)
+    )
+
     conn.commit()
     conn.close()
+
     return redirect("/dentists")
 
 
@@ -525,9 +598,12 @@ def job_tracking():
         due_date = request.form["due_date"].strip()
         status = request.form["status"].strip()
 
-        if (patient_name and dentist_name and job_type
-                and order_date and due_date and status):
+        if (
+            patient_name and dentist_name and job_type
+            and order_date and due_date and status
+        ):
             conn = get_db()
+
             conn.execute("""
                 INSERT INTO jobs
                 (patient_name, dentist_name, job_type,
@@ -537,6 +613,7 @@ def job_tracking():
                 patient_name, dentist_name, job_type,
                 order_date, due_date, status
             ))
+
             conn.commit()
             conn.close()
 
@@ -548,10 +625,10 @@ def job_tracking():
     if search_query:
         job_list = conn.execute("""
             SELECT * FROM jobs
-            WHERE patient_name LIKE ?
-            OR dentist_name LIKE ?
-            OR job_type LIKE ?
-            OR status LIKE ?
+            WHERE patient_name ILIKE ?
+            OR dentist_name ILIKE ?
+            OR job_type ILIKE ?
+            OR status ILIKE ?
             ORDER BY id DESC
         """, (
             f"%{search_query}%",
@@ -559,6 +636,7 @@ def job_tracking():
             f"%{search_query}%",
             f"%{search_query}%"
         )).fetchall()
+
     else:
         job_list = conn.execute(
             "SELECT * FROM jobs ORDER BY id DESC"
@@ -586,8 +664,10 @@ def edit_job(id):
         due_date = request.form["due_date"].strip()
         status = request.form["status"].strip()
 
-        if (patient_name and dentist_name and job_type
-                and order_date and due_date and status):
+        if (
+            patient_name and dentist_name and job_type
+            and order_date and due_date and status
+        ):
             conn.execute("""
                 UPDATE jobs
                 SET patient_name=?, dentist_name=?, job_type=?,
@@ -597,13 +677,15 @@ def edit_job(id):
                 patient_name, dentist_name, job_type,
                 order_date, due_date, status, id
             ))
+
             conn.commit()
 
         conn.close()
         return redirect("/job_tracking")
 
     job = conn.execute(
-        "SELECT * FROM jobs WHERE id=?", (id,)
+        "SELECT * FROM jobs WHERE id=?",
+        (id,)
     ).fetchone()
 
     conn.close()
@@ -618,9 +700,15 @@ def edit_job(id):
 @login_required
 def delete_job(id):
     conn = get_db()
-    conn.execute("DELETE FROM jobs WHERE id=?", (id,))
+
+    conn.execute(
+        "DELETE FROM jobs WHERE id=?",
+        (id,)
+    )
+
     conn.commit()
     conn.close()
+
     return redirect("/job_tracking")
 
 
@@ -636,11 +724,13 @@ def production():
         start_date = request.form["start_date"].strip()
         status = request.form["status"].strip()
 
-        if (job_id.isdigit() and technician and stage
-                and start_date and status in
-                ["Pending", "In Progress", "Completed"]):
-
+        if (
+            job_id.isdigit() and technician and stage
+            and start_date
+            and status in ["Pending", "In Progress", "Completed"]
+        ):
             conn = get_db()
+
             conn.execute("""
                 INSERT INTO productions
                 (job_id, technician, stage, start_date, status)
@@ -649,6 +739,7 @@ def production():
                 int(job_id), technician, stage,
                 start_date, status
             ))
+
             conn.commit()
             conn.close()
 
@@ -661,10 +752,10 @@ def production():
         production_list = conn.execute("""
             SELECT id, job_id, technician, stage, start_date, status
             FROM productions
-            WHERE CAST(job_id AS TEXT) LIKE ?
-            OR technician LIKE ?
-            OR stage LIKE ?
-            OR status LIKE ?
+            WHERE CAST(job_id AS TEXT) ILIKE ?
+            OR technician ILIKE ?
+            OR stage ILIKE ?
+            OR status ILIKE ?
             ORDER BY id DESC
         """, (
             f"%{search_query}%",
@@ -672,6 +763,7 @@ def production():
             f"%{search_query}%",
             f"%{search_query}%"
         )).fetchall()
+
     else:
         production_list = conn.execute("""
             SELECT id, job_id, technician, stage, start_date, status
@@ -700,10 +792,11 @@ def edit_production(id):
         start_date = request.form["start_date"].strip()
         status = request.form["status"].strip()
 
-        if (job_id.isdigit() and technician and stage
-                and start_date and status in
-                ["Pending", "In Progress", "Completed"]):
-
+        if (
+            job_id.isdigit() and technician and stage
+            and start_date
+            and status in ["Pending", "In Progress", "Completed"]
+        ):
             conn.execute("""
                 UPDATE productions
                 SET job_id=?, technician=?, stage=?,
@@ -713,6 +806,7 @@ def edit_production(id):
                 int(job_id), technician, stage,
                 start_date, status, id
             ))
+
             conn.commit()
 
         conn.close()
@@ -721,7 +815,7 @@ def edit_production(id):
     production_item = conn.execute("""
         SELECT id, job_id, technician, stage, start_date, status
         FROM productions
-        WHERE id = ?
+        WHERE id=?
     """, (id,)).fetchone()
 
     conn.close()
@@ -739,13 +833,19 @@ def edit_production(id):
 @login_required
 def delete_production(id):
     conn = get_db()
-    conn.execute("DELETE FROM productions WHERE id=?", (id,))
+
+    conn.execute(
+        "DELETE FROM productions WHERE id=?",
+        (id,)
+    )
+
     conn.commit()
     conn.close()
+
     return redirect("/production")
 
 
-# BILLING MANAGEMENT
+# BILLING - EXCEL EXPORT
 
 @app.route("/export_billing")
 @login_required
@@ -782,6 +882,7 @@ def export_billing():
         max_length = max(
             len(str(cell.value or "")) for cell in column
         )
+
         sheet.column_dimensions[
             column[0].column_letter
         ].width = max_length + 4
@@ -794,9 +895,14 @@ def export_billing():
         buffer,
         as_attachment=True,
         download_name="Billing_Records.xlsx",
-        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        mimetype=(
+            "application/vnd.openxmlformats-officedocument."
+            "spreadsheetml.sheet"
+        )
     )
 
+
+# BILLING - PDF INVOICE
 
 @app.route("/download_invoice/<int:id>")
 @login_required
@@ -804,12 +910,16 @@ def download_invoice(id):
     conn = get_db()
 
     bill = conn.execute(
-        "SELECT * FROM bills WHERE id = ?", (id,)
+        "SELECT * FROM bills WHERE id=?",
+        (id,)
     ).fetchone()
 
-    settings_data = dict(conn.execute(
-        "SELECT setting_name, setting_value FROM settings"
-    ).fetchall())
+    settings_rows = conn.execute("""
+        SELECT setting_name, setting_value
+        FROM settings
+    """).fetchall()
+
+    settings_data = dict(settings_rows)
 
     conn.close()
 
@@ -826,32 +936,85 @@ def download_invoice(id):
     styles = getSampleStyleSheet()
     content = []
 
-    clinic_name = settings_data.get("clinic_name", "Dental Clinic")
+    clinic_name = settings_data.get(
+        "clinic_name", "Dental Clinic"
+    )
+
     clinic_phone = settings_data.get("phone", "")
     clinic_email = settings_data.get("email", "")
     clinic_address = settings_data.get("address", "")
 
-    content.append(Paragraph(clinic_name, styles["Title"]))
+    content.append(
+        Paragraph(clinic_name, styles["Title"])
+    )
+
     content.append(Spacer(1, 15))
 
-    content.append(Paragraph("DENTAL INVOICE", styles["Heading1"]))
+    content.append(
+        Paragraph("DENTAL INVOICE", styles["Heading1"])
+    )
+
     content.append(Spacer(1, 15))
 
-    content.append(Paragraph(f"Invoice ID: {bill[0]}", styles["Normal"]))
-    content.append(Paragraph(f"Job ID: {bill[1]}", styles["Normal"]))
-    content.append(Paragraph(f"Patient Name: {bill[2]}", styles["Normal"]))
-    content.append(Paragraph(f"Amount: INR {bill[3]:,.2f}", styles["Normal"]))
-    content.append(Paragraph(f"Bill Date: {bill[4]}", styles["Normal"]))
-    content.append(Paragraph(f"Payment Method: {bill[5]}", styles["Normal"]))
-    content.append(Paragraph(f"Payment Status: {bill[6]}", styles["Normal"]))
+    content.append(
+        Paragraph(f"Invoice ID: {bill[0]}", styles["Normal"])
+    )
+
+    content.append(
+        Paragraph(f"Job ID: {bill[1]}", styles["Normal"])
+    )
+
+    content.append(
+        Paragraph(f"Patient Name: {bill[2]}", styles["Normal"])
+    )
+
+    content.append(
+        Paragraph(
+            f"Amount: INR {bill[3]:,.2f}",
+            styles["Normal"]
+        )
+    )
+
+    content.append(
+        Paragraph(f"Bill Date: {bill[4]}", styles["Normal"])
+    )
+
+    content.append(
+        Paragraph(
+            f"Payment Method: {bill[5]}",
+            styles["Normal"]
+        )
+    )
+
+    content.append(
+        Paragraph(
+            f"Payment Status: {bill[6]}",
+            styles["Normal"]
+        )
+    )
 
     content.append(Spacer(1, 25))
-    content.append(Paragraph(f"Phone: {clinic_phone}", styles["Normal"]))
-    content.append(Paragraph(f"Email: {clinic_email}", styles["Normal"]))
-    content.append(Paragraph(f"Address: {clinic_address}", styles["Normal"]))
+
+    content.append(
+        Paragraph(f"Phone: {clinic_phone}", styles["Normal"])
+    )
+
+    content.append(
+        Paragraph(f"Email: {clinic_email}", styles["Normal"])
+    )
+
+    content.append(
+        Paragraph(f"Address: {clinic_address}", styles["Normal"])
+    )
 
     content.append(Spacer(1, 25))
-    content.append(Paragraph("Thank you for your business!", styles["Italic"]))
+
+    content.append(
+        Paragraph(
+            "Thank you for your business!",
+            styles["Italic"]
+        )
+    )
 
     pdf.build(content)
     buffer.seek(0)
@@ -863,6 +1026,8 @@ def download_invoice(id):
         mimetype="application/pdf"
     )
 
+
+# BILLING MANAGEMENT
 
 @app.route("/billing", methods=["GET", "POST"])
 @login_required
@@ -880,9 +1045,12 @@ def billing():
         except ValueError:
             amount = -1
 
-        if (job_id.isdigit() and patient_name and amount >= 0
-                and bill_date and payment_method and payment_status):
+        if (
+            job_id.isdigit() and patient_name and amount >= 0
+            and bill_date and payment_method and payment_status
+        ):
             conn = get_db()
+
             conn.execute("""
                 INSERT INTO bills
                 (job_id, patient_name, amount, bill_date,
@@ -892,6 +1060,7 @@ def billing():
                 int(job_id), patient_name, amount, bill_date,
                 payment_method, payment_status
             ))
+
             conn.commit()
             conn.close()
 
@@ -903,10 +1072,10 @@ def billing():
     if search_query:
         bill_list = conn.execute("""
             SELECT * FROM bills
-            WHERE CAST(job_id AS TEXT) LIKE ?
-            OR patient_name LIKE ?
-            OR payment_method LIKE ?
-            OR payment_status LIKE ?
+            WHERE CAST(job_id AS TEXT) ILIKE ?
+            OR patient_name ILIKE ?
+            OR payment_method ILIKE ?
+            OR payment_status ILIKE ?
             ORDER BY id DESC
         """, (
             f"%{search_query}%",
@@ -914,6 +1083,7 @@ def billing():
             f"%{search_query}%",
             f"%{search_query}%"
         )).fetchall()
+
     else:
         bill_list = conn.execute(
             "SELECT * FROM bills ORDER BY id DESC"
@@ -946,8 +1116,10 @@ def edit_bill(id):
         except ValueError:
             amount = -1
 
-        if (job_id.isdigit() and patient_name and amount >= 0
-                and bill_date and payment_method and payment_status):
+        if (
+            job_id.isdigit() and patient_name and amount >= 0
+            and bill_date and payment_method and payment_status
+        ):
             conn.execute("""
                 UPDATE bills
                 SET job_id=?, patient_name=?, amount=?, bill_date=?,
@@ -957,13 +1129,15 @@ def edit_bill(id):
                 int(job_id), patient_name, amount, bill_date,
                 payment_method, payment_status, id
             ))
+
             conn.commit()
 
         conn.close()
         return redirect("/billing")
 
     bill = conn.execute(
-        "SELECT * FROM bills WHERE id=?", (id,)
+        "SELECT * FROM bills WHERE id=?",
+        (id,)
     ).fetchone()
 
     conn.close()
@@ -978,9 +1152,15 @@ def edit_bill(id):
 @login_required
 def delete_bill(id):
     conn = get_db()
-    conn.execute("DELETE FROM bills WHERE id=?", (id,))
+
+    conn.execute(
+        "DELETE FROM bills WHERE id=?",
+        (id,)
+    )
+
     conn.commit()
     conn.close()
+
     return redirect("/billing")
 
 
@@ -1059,10 +1239,21 @@ def settings():
     conn = get_db()
 
     if request.method == "POST":
-        clinic_name = request.form.get("clinic_name", "").strip()
-        phone = request.form.get("phone", "").strip()
-        email = request.form.get("email", "").strip()
-        address = request.form.get("address", "").strip()
+        clinic_name = request.form.get(
+            "clinic_name", ""
+        ).strip()
+
+        phone = request.form.get(
+            "phone", ""
+        ).strip()
+
+        email = request.form.get(
+            "email", ""
+        ).strip()
+
+        address = request.form.get(
+            "address", ""
+        ).strip()
 
         settings_data = [
             ("clinic_name", clinic_name),
@@ -1075,13 +1266,14 @@ def settings():
             conn.executemany("""
                 INSERT INTO settings (setting_name, setting_value)
                 VALUES (?, ?)
-                ON CONFLICT(setting_name)
-                DO UPDATE SET setting_value = excluded.setting_value
+                ON CONFLICT (setting_name)
+                DO UPDATE SET setting_value = EXCLUDED.setting_value
             """, settings_data)
 
             conn.commit()
 
-        except sqlite3.Error as e:
+        except Error as e:
+            conn.connection.rollback()
             print("Settings Save Error:", e)
 
         finally:
@@ -1104,6 +1296,8 @@ def settings():
         saved=request.args.get("saved") == "1"
     )
 
+
+# INITIALIZE DATABASE
 
 init_db()
 
