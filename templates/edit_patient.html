@@ -1,0 +1,57 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Edit Patient</title>
+
+    <link rel="stylesheet"
+    href="{{ url_for('static', filename='style.css') }}">
+</head>
+
+<body>
+
+<div class="container">
+
+    <aside class="sidebar">
+        <h2>🦷 Dental Factory</h2>
+        <p class="subtitle">Management System</p>
+
+        <nav>
+            <a href="/">Dashboard</a>
+            <a href="/patients" class="active">Patients</a>
+        </nav>
+    </aside>
+
+    <main class="main-content">
+
+        <h1>Edit Patient Details</h1>
+
+        <form method="POST"
+              action="/edit_patient/{{ patient[0] }}"
+              class="patient-form">
+
+            <label>Patient Name</label>
+            <input type="text" name="name"
+                   value="{{ patient[1] }}" required>
+
+            <label>Phone Number</label>
+            <input type="tel" name="phone"
+                   value="{{ patient[2] }}" required>
+
+            <label>Address</label>
+            <textarea name="address" required>{{ patient[3] }}</textarea>
+
+            <button type="submit">Update Patient</button>
+
+            <a href="/patients">Cancel</a>
+
+        </form>
+
+    </main>
+
+</div>
+
+</body>
+</html>

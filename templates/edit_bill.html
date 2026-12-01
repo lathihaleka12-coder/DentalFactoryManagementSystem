@@ -1,0 +1,133 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Edit Bill</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+
+    <style>
+        .main-content {
+            margin-left: 350px;
+            padding: 30px;
+            background: #f3f6fa;
+            min-height: 100vh;
+        }
+
+        .form-container {
+            background: white;
+            padding: 35px;
+            border-radius: 18px;
+            max-width: 750px;
+            box-shadow: 0 5px 20px rgba(0,0,0,0.07);
+        }
+
+        label {
+            display: block;
+            margin: 15px 0 8px;
+            font-weight: bold;
+        }
+
+        input, select {
+            width: 100%;
+            padding: 13px;
+            border: 1px solid #ccc;
+            border-radius: 9px;
+            box-sizing: border-box;
+            font-size: 15px;
+        }
+
+        button, .cancel-btn {
+            display: inline-block;
+            margin-top: 22px;
+            padding: 12px 25px;
+            border: none;
+            border-radius: 8px;
+            text-decoration: none;
+            cursor: pointer;
+            color: white;
+            font-size: 15px;
+        }
+
+        button {
+            background: #07858e;
+        }
+
+        .cancel-btn {
+            background: #777;
+        }
+
+        @media (max-width: 800px) {
+            .main-content {
+                margin-left: 0;
+                padding: 15px;
+            }
+        }
+    </style>
+</head>
+
+<body>
+
+<div class="sidebar">
+    <a href="/">Dashboard</a>
+    <a href="/patients">Patients</a>
+    <a href="/dentists">Dentists</a>
+    <a href="/job_tracking">Job Tracking</a>
+    <a href="/production">Production</a>
+    <a href="/billing" class="active">Billing</a>
+    <a href="/reports">Reports</a>
+    <a href="/settings">Settings</a>
+</div>
+
+<div class="main-content">
+
+    <div class="form-container">
+
+        <h1>Edit Bill</h1>
+
+        <form method="POST">
+
+            <label>Job ID</label>
+            <input type="number" name="job_id"
+                   value="{{ bill[1] }}" min="1" required>
+
+            <label>Patient Name</label>
+            <input type="text" name="patient_name"
+                   value="{{ bill[2] }}" required>
+
+            <label>Amount (₹)</label>
+            <input type="number" name="amount"
+                   value="{{ bill[3] }}" min="0"
+                   step="0.01" required>
+
+            <label>Bill Date</label>
+            <input type="date" name="bill_date"
+                   value="{{ bill[4] }}" required>
+
+            <label>Payment Method</label>
+            <select name="payment_method" required>
+                <option value="Cash" {% if bill[5] == 'Cash' %}selected{% endif %}>Cash</option>
+                <option value="UPI" {% if bill[5] == 'UPI' %}selected{% endif %}>UPI</option>
+                <option value="Card" {% if bill[5] == 'Card' %}selected{% endif %}>Card</option>
+                <option value="Bank Transfer" {% if bill[5] == 'Bank Transfer' %}selected{% endif %}>Bank Transfer</option>
+            </select>
+
+            <label>Payment Status</label>
+            <select name="payment_status" required>
+                <option value="Paid" {% if bill[6] == 'Paid' %}selected{% endif %}>Paid</option>
+                <option value="Pending" {% if bill[6] == 'Pending' %}selected{% endif %}>Pending</option>
+            </select>
+
+            <button type="submit">Update Bill</button>
+
+            <a href="/billing" class="cancel-btn">Cancel</a>
+
+        </form>
+
+    </div>
+
+</div>
+
+</body>
+</html>

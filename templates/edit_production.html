@@ -1,0 +1,77 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Edit Production</title>
+
+    <link rel="stylesheet"
+    href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<div class="container">
+
+    <aside class="sidebar">
+        <h2>🦷 Dental Factory</h2>
+        <p class="subtitle">Management System</p>
+
+        <nav>
+            <a href="/">Dashboard</a>
+            <a href="/patients">Patients</a>
+            <a href="/dentists">Dentists</a>
+            <a href="/job_tracking">Job Tracking</a>
+            <a href="/production" class="active">Production</a>
+            <a href="/billing">Billing</a>
+            <a href="/reports">Reports</a>
+            <a href="/settings">Settings</a>
+        </nav>
+    </aside>
+
+    <main class="main-content">
+
+        <h1>Edit Production Details</h1>
+
+        <form method="POST" class="patient-form">
+
+            <label>Job ID</label>
+            <input type="number" name="job_id"
+                   value="{{ item[1] }}" required>
+
+            <label>Technician Name</label>
+            <input type="text" name="technician"
+                   value="{{ item[2] }}" required>
+
+            <label>Production Stage</label>
+            <select name="stage" required>
+                <option value="Designing" {% if item[3] == 'Designing' %}selected{% endif %}>Designing</option>
+                <option value="Manufacturing" {% if item[3] == 'Manufacturing' %}selected{% endif %}>Manufacturing</option>
+                <option value="Finishing" {% if item[3] == 'Finishing' %}selected{% endif %}>Finishing</option>
+                <option value="Quality Checking" {% if item[3] == 'Quality Checking' %}selected{% endif %}>Quality Checking</option>
+                <option value="Ready for Delivery" {% if item[3] == 'Ready for Delivery' %}selected{% endif %}>Ready for Delivery</option>
+            </select>
+
+            <label>Start Date</label>
+            <input type="date" name="start_date"
+                   value="{{ item[4] }}" required>
+
+            <label>Status</label>
+            <select name="status" required>
+                <option value="Pending" {% if item[5] == 'Pending' %}selected{% endif %}>Pending</option>
+                <option value="In Progress" {% if item[5] == 'In Progress' %}selected{% endif %}>In Progress</option>
+                <option value="Completed" {% if item[5] == 'Completed' %}selected{% endif %}>Completed</option>
+            </select>
+
+            <button type="submit">Update Production</button>
+
+            <a href="/production">Cancel</a>
+
+        </form>
+
+    </main>
+
+</div>
+
+</body>
+</html>
