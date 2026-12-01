@@ -1,20 +1,47 @@
 
-from flask import Flask, render_template, request, redirect
+from flask import Flask, render_template, request, redirect, session, send_file
+from werkzeug.security import generate_password_hash, check_password_hash
+from functools import wraps
+from datetime import timedelta
 import sqlite3
 import os
+import secrets
+from openpyxl import Workbook
+from io import BytesIO
+from reportlab.lib.pagesizes import A4
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+from reportlab.lib.styles import getSampleStyleSheet
 
 app = Flask(__name__)
+
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=True,
+    PERMANENT_SESSION_LIFETIME=timedelta(minutes=30)
+)
 
 DATABASE = os.path.join(app.root_path, "database", "dental.db")
 
 
 def get_db():
-    return sqlite3.connect(DATABASE)
+    conn = sqlite3.connect(DATABASE)
+    return conn
 
 
 def init_db():
     os.makedirs(os.path.dirname(DATABASE), exist_ok=True)
     conn = get_db()
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL
+        )
+    """)
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS patients (
@@ -105,9 +132,105 @@ def init_db():
     conn.close()
 
 
+# ADMIN AUTHENTICATION
+
+def login_required(view):
+    @wraps(view)
+    def wrapped_view(*args, **kwargs):
+        if "user_id" not in session:
+            return redirect("/login")
+        return view(*args, **kwargs)
+    return wrapped_view
+
+
+@app.route("/setup-admin", methods=["GET", "POST"])
+def setup_admin():
+    conn = get_db()
+    admin_exists = conn.execute(
+        "SELECT id FROM users LIMIT 1"
+    ).fetchone()
+    conn.close()
+
+    if admin_exists:
+        return redirect("/login")
+
+    error = None
+
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        confirm_password = request.form.get("confirm_password", "")
+
+        if not username or not password:
+            error = "Please enter a username and password."
+        elif len(password) < 8:
+            error = "Password must contain at least 8 characters."
+        elif password != confirm_password:
+            error = "Passwords do not match."
+        else:
+            conn = get_db()
+
+            try:
+                conn.execute(
+                    "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                    (username, generate_password_hash(password))
+                )
+                conn.commit()
+                return redirect("/login")
+
+            except sqlite3.IntegrityError:
+                error = "That username already exists."
+
+            finally:
+                conn.close()
+
+    return render_template("setup_admin.html", error=error)
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if "user_id" in session:
+        return redirect("/")
+
+    error = None
+
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+
+        conn = get_db()
+
+        user = conn.execute(
+            "SELECT id, username, password_hash FROM users WHERE username = ?",
+            (username,)
+        ).fetchone()
+
+        conn.close()
+
+        if user and check_password_hash(user[2], password):
+            session.clear()
+            session["user_id"] = user[0]
+            session["username"] = user[1]
+            session.permanent = True
+
+            return redirect("/")
+
+        error = "Invalid username or password."
+
+    return render_template("login.html", error=error)
+
+
+@app.route("/logout", methods=["GET"])
+@login_required
+def logout():
+    session.clear()
+    return redirect("/login")
+
+
 # DASHBOARD
 
 @app.route("/")
+@login_required
 def home():
     conn = get_db()
 
@@ -150,6 +273,44 @@ def home():
         WHERE payment_status = 'Pending'
     """).fetchone()[0]
 
+    notifications = []
+
+    overdue_jobs = conn.execute("""
+        SELECT patient_name, job_type, due_date
+        FROM jobs
+        WHERE due_date < date('now', 'localtime')
+        AND status != 'Completed'
+    """).fetchall()
+
+    for job in overdue_jobs:
+        notifications.append(
+            f"Overdue Job: {job[0]} - {job[1]} (Due: {job[2]})"
+        )
+
+    pending_bills = conn.execute("""
+        SELECT patient_name, amount
+        FROM bills
+        WHERE payment_status = 'Pending'
+    """).fetchall()
+
+    for bill in pending_bills:
+        notifications.append(
+            f"Pending Payment: {bill[0]} - INR {bill[1]:,.2f}"
+        )
+
+    recent_completed = conn.execute("""
+        SELECT patient_name, job_type
+        FROM jobs
+        WHERE status = 'Completed'
+        ORDER BY id DESC
+        LIMIT 5
+    """).fetchall()
+
+    for job in recent_completed:
+        notifications.append(
+            f"Completed Job: {job[0]} - {job[1]}"
+        )
+
     conn.close()
 
     return render_template(
@@ -161,13 +322,15 @@ def home():
         todays_production=todays_production,
         total_production=total_production,
         total_revenue=total_revenue,
-        pending_payment=pending_payment
+        pending_payment=pending_payment,
+        notifications=notifications
     )
 
 
 # PATIENT MANAGEMENT
 
 @app.route("/patients", methods=["GET", "POST"])
+@login_required
 def patients():
     if request.method == "POST":
         name = request.form["name"].strip()
@@ -185,16 +348,34 @@ def patients():
 
         return redirect("/patients")
 
+    search_query = request.args.get("q", "").strip()
     conn = get_db()
-    patient_list = conn.execute(
-        "SELECT * FROM patients ORDER BY id DESC"
-    ).fetchall()
+
+    if search_query:
+        patient_list = conn.execute("""
+            SELECT * FROM patients
+            WHERE name LIKE ? OR phone LIKE ?
+            ORDER BY id DESC
+        """, (
+            f"%{search_query}%",
+            f"%{search_query}%"
+        )).fetchall()
+    else:
+        patient_list = conn.execute(
+            "SELECT * FROM patients ORDER BY id DESC"
+        ).fetchall()
+
     conn.close()
 
-    return render_template("patients.html", patients=patient_list)
+    return render_template(
+        "patients.html",
+        patients=patient_list,
+        search_query=search_query
+    )
 
 
 @app.route("/edit_patient/<int:id>", methods=["GET", "POST"])
+@login_required
 def edit_patient(id):
     conn = get_db()
 
@@ -216,6 +397,7 @@ def edit_patient(id):
     patient = conn.execute(
         "SELECT * FROM patients WHERE id=?", (id,)
     ).fetchone()
+
     conn.close()
 
     if patient is None:
@@ -225,6 +407,7 @@ def edit_patient(id):
 
 
 @app.route("/delete_patient/<int:id>", methods=["POST"])
+@login_required
 def delete_patient(id):
     conn = get_db()
     conn.execute("DELETE FROM patients WHERE id=?", (id,))
@@ -236,6 +419,7 @@ def delete_patient(id):
 # DENTIST MANAGEMENT
 
 @app.route("/dentists", methods=["GET", "POST"])
+@login_required
 def dentists():
     if request.method == "POST":
         name = request.form["name"].strip()
@@ -255,16 +439,37 @@ def dentists():
 
         return redirect("/dentists")
 
+    search_query = request.args.get("q", "").strip()
     conn = get_db()
-    dentist_list = conn.execute(
-        "SELECT * FROM dentists ORDER BY id DESC"
-    ).fetchall()
+
+    if search_query:
+        dentist_list = conn.execute("""
+            SELECT * FROM dentists
+            WHERE name LIKE ?
+            OR specialization LIKE ?
+            OR phone LIKE ?
+            ORDER BY id DESC
+        """, (
+            f"%{search_query}%",
+            f"%{search_query}%",
+            f"%{search_query}%"
+        )).fetchall()
+    else:
+        dentist_list = conn.execute(
+            "SELECT * FROM dentists ORDER BY id DESC"
+        ).fetchall()
+
     conn.close()
 
-    return render_template("dentists.html", dentists=dentist_list)
+    return render_template(
+        "dentists.html",
+        dentists=dentist_list,
+        search_query=search_query
+    )
 
 
 @app.route("/edit_dentist/<int:id>", methods=["GET", "POST"])
+@login_required
 def edit_dentist(id):
     conn = get_db()
 
@@ -288,6 +493,7 @@ def edit_dentist(id):
     dentist = conn.execute(
         "SELECT * FROM dentists WHERE id=?", (id,)
     ).fetchone()
+
     conn.close()
 
     if dentist is None:
@@ -297,6 +503,7 @@ def edit_dentist(id):
 
 
 @app.route("/delete_dentist/<int:id>", methods=["POST"])
+@login_required
 def delete_dentist(id):
     conn = get_db()
     conn.execute("DELETE FROM dentists WHERE id=?", (id,))
@@ -308,6 +515,7 @@ def delete_dentist(id):
 # JOB TRACKING MANAGEMENT
 
 @app.route("/job_tracking", methods=["GET", "POST"])
+@login_required
 def job_tracking():
     if request.method == "POST":
         patient_name = request.form["patient_name"].strip()
@@ -334,16 +542,39 @@ def job_tracking():
 
         return redirect("/job_tracking")
 
+    search_query = request.args.get("q", "").strip()
     conn = get_db()
-    job_list = conn.execute(
-        "SELECT * FROM jobs ORDER BY id DESC"
-    ).fetchall()
+
+    if search_query:
+        job_list = conn.execute("""
+            SELECT * FROM jobs
+            WHERE patient_name LIKE ?
+            OR dentist_name LIKE ?
+            OR job_type LIKE ?
+            OR status LIKE ?
+            ORDER BY id DESC
+        """, (
+            f"%{search_query}%",
+            f"%{search_query}%",
+            f"%{search_query}%",
+            f"%{search_query}%"
+        )).fetchall()
+    else:
+        job_list = conn.execute(
+            "SELECT * FROM jobs ORDER BY id DESC"
+        ).fetchall()
+
     conn.close()
 
-    return render_template("job_tracking.html", jobs=job_list)
+    return render_template(
+        "job_tracking.html",
+        jobs=job_list,
+        search_query=search_query
+    )
 
 
 @app.route("/edit_job/<int:id>", methods=["GET", "POST"])
+@login_required
 def edit_job(id):
     conn = get_db()
 
@@ -374,6 +605,7 @@ def edit_job(id):
     job = conn.execute(
         "SELECT * FROM jobs WHERE id=?", (id,)
     ).fetchone()
+
     conn.close()
 
     if job is None:
@@ -383,6 +615,7 @@ def edit_job(id):
 
 
 @app.route("/delete_job/<int:id>", methods=["POST"])
+@login_required
 def delete_job(id):
     conn = get_db()
     conn.execute("DELETE FROM jobs WHERE id=?", (id,))
@@ -394,6 +627,7 @@ def delete_job(id):
 # PRODUCTION MANAGEMENT
 
 @app.route("/production", methods=["GET", "POST"])
+@login_required
 def production():
     if request.method == "POST":
         job_id = request.form["job_id"].strip()
@@ -420,21 +654,42 @@ def production():
 
         return redirect("/production")
 
+    search_query = request.args.get("q", "").strip()
     conn = get_db()
-    production_list = conn.execute("""
-        SELECT id, job_id, technician, stage, start_date, status
-        FROM productions
-        ORDER BY id DESC
-    """).fetchall()
+
+    if search_query:
+        production_list = conn.execute("""
+            SELECT id, job_id, technician, stage, start_date, status
+            FROM productions
+            WHERE CAST(job_id AS TEXT) LIKE ?
+            OR technician LIKE ?
+            OR stage LIKE ?
+            OR status LIKE ?
+            ORDER BY id DESC
+        """, (
+            f"%{search_query}%",
+            f"%{search_query}%",
+            f"%{search_query}%",
+            f"%{search_query}%"
+        )).fetchall()
+    else:
+        production_list = conn.execute("""
+            SELECT id, job_id, technician, stage, start_date, status
+            FROM productions
+            ORDER BY id DESC
+        """).fetchall()
+
     conn.close()
 
     return render_template(
         "production.html",
-        productions=production_list
+        productions=production_list,
+        search_query=search_query
     )
 
 
 @app.route("/edit_production/<int:id>", methods=["GET", "POST"])
+@login_required
 def edit_production(id):
     conn = get_db()
 
@@ -468,6 +723,7 @@ def edit_production(id):
         FROM productions
         WHERE id = ?
     """, (id,)).fetchone()
+
     conn.close()
 
     if production_item is None:
@@ -480,6 +736,7 @@ def edit_production(id):
 
 
 @app.route("/delete_production/<int:id>", methods=["POST"])
+@login_required
 def delete_production(id):
     conn = get_db()
     conn.execute("DELETE FROM productions WHERE id=?", (id,))
@@ -490,7 +747,125 @@ def delete_production(id):
 
 # BILLING MANAGEMENT
 
+@app.route("/export_billing")
+@login_required
+def export_billing():
+    conn = get_db()
+
+    bills = conn.execute("""
+        SELECT id, job_id, patient_name, amount,
+               bill_date, payment_method, payment_status
+        FROM bills
+        ORDER BY id DESC
+    """).fetchall()
+
+    conn.close()
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Billing Records"
+
+    sheet.append([
+        "Bill ID",
+        "Job ID",
+        "Patient Name",
+        "Amount",
+        "Bill Date",
+        "Payment Method",
+        "Payment Status"
+    ])
+
+    for bill in bills:
+        sheet.append(list(bill))
+
+    for column in sheet.columns:
+        max_length = max(
+            len(str(cell.value or "")) for cell in column
+        )
+        sheet.column_dimensions[
+            column[0].column_letter
+        ].width = max_length + 4
+
+    buffer = BytesIO()
+    workbook.save(buffer)
+    buffer.seek(0)
+
+    return send_file(
+        buffer,
+        as_attachment=True,
+        download_name="Billing_Records.xlsx",
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+
+
+@app.route("/download_invoice/<int:id>")
+@login_required
+def download_invoice(id):
+    conn = get_db()
+
+    bill = conn.execute(
+        "SELECT * FROM bills WHERE id = ?", (id,)
+    ).fetchone()
+
+    settings_data = dict(conn.execute(
+        "SELECT setting_name, setting_value FROM settings"
+    ).fetchall())
+
+    conn.close()
+
+    if not bill:
+        return redirect("/billing")
+
+    buffer = BytesIO()
+
+    pdf = SimpleDocTemplate(
+        buffer,
+        pagesize=A4
+    )
+
+    styles = getSampleStyleSheet()
+    content = []
+
+    clinic_name = settings_data.get("clinic_name", "Dental Clinic")
+    clinic_phone = settings_data.get("phone", "")
+    clinic_email = settings_data.get("email", "")
+    clinic_address = settings_data.get("address", "")
+
+    content.append(Paragraph(clinic_name, styles["Title"]))
+    content.append(Spacer(1, 15))
+
+    content.append(Paragraph("DENTAL INVOICE", styles["Heading1"]))
+    content.append(Spacer(1, 15))
+
+    content.append(Paragraph(f"Invoice ID: {bill[0]}", styles["Normal"]))
+    content.append(Paragraph(f"Job ID: {bill[1]}", styles["Normal"]))
+    content.append(Paragraph(f"Patient Name: {bill[2]}", styles["Normal"]))
+    content.append(Paragraph(f"Amount: INR {bill[3]:,.2f}", styles["Normal"]))
+    content.append(Paragraph(f"Bill Date: {bill[4]}", styles["Normal"]))
+    content.append(Paragraph(f"Payment Method: {bill[5]}", styles["Normal"]))
+    content.append(Paragraph(f"Payment Status: {bill[6]}", styles["Normal"]))
+
+    content.append(Spacer(1, 25))
+    content.append(Paragraph(f"Phone: {clinic_phone}", styles["Normal"]))
+    content.append(Paragraph(f"Email: {clinic_email}", styles["Normal"]))
+    content.append(Paragraph(f"Address: {clinic_address}", styles["Normal"]))
+
+    content.append(Spacer(1, 25))
+    content.append(Paragraph("Thank you for your business!", styles["Italic"]))
+
+    pdf.build(content)
+    buffer.seek(0)
+
+    return send_file(
+        buffer,
+        as_attachment=True,
+        download_name=f"Invoice_{bill[0]}.pdf",
+        mimetype="application/pdf"
+    )
+
+
 @app.route("/billing", methods=["GET", "POST"])
+@login_required
 def billing():
     if request.method == "POST":
         job_id = request.form["job_id"].strip()
@@ -522,16 +897,39 @@ def billing():
 
         return redirect("/billing")
 
+    search_query = request.args.get("q", "").strip()
     conn = get_db()
-    bill_list = conn.execute(
-        "SELECT * FROM bills ORDER BY id DESC"
-    ).fetchall()
+
+    if search_query:
+        bill_list = conn.execute("""
+            SELECT * FROM bills
+            WHERE CAST(job_id AS TEXT) LIKE ?
+            OR patient_name LIKE ?
+            OR payment_method LIKE ?
+            OR payment_status LIKE ?
+            ORDER BY id DESC
+        """, (
+            f"%{search_query}%",
+            f"%{search_query}%",
+            f"%{search_query}%",
+            f"%{search_query}%"
+        )).fetchall()
+    else:
+        bill_list = conn.execute(
+            "SELECT * FROM bills ORDER BY id DESC"
+        ).fetchall()
+
     conn.close()
 
-    return render_template("billing.html", bills=bill_list)
+    return render_template(
+        "billing.html",
+        bills=bill_list,
+        search_query=search_query
+    )
 
 
 @app.route("/edit_bill/<int:id>", methods=["GET", "POST"])
+@login_required
 def edit_bill(id):
     conn = get_db()
 
@@ -567,6 +965,7 @@ def edit_bill(id):
     bill = conn.execute(
         "SELECT * FROM bills WHERE id=?", (id,)
     ).fetchone()
+
     conn.close()
 
     if bill is None:
@@ -576,6 +975,7 @@ def edit_bill(id):
 
 
 @app.route("/delete_bill/<int:id>", methods=["POST"])
+@login_required
 def delete_bill(id):
     conn = get_db()
     conn.execute("DELETE FROM bills WHERE id=?", (id,))
@@ -587,6 +987,7 @@ def delete_bill(id):
 # REPORTS
 
 @app.route("/reports")
+@login_required
 def reports():
     conn = get_db()
 
@@ -653,15 +1054,9 @@ def reports():
 # SETTINGS
 
 @app.route("/settings", methods=["GET", "POST"])
+@login_required
 def settings():
     conn = get_db()
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS settings (
-            setting_name TEXT PRIMARY KEY,
-            setting_value TEXT
-        )
-    """)
 
     if request.method == "POST":
         clinic_name = request.form.get("clinic_name", "").strip()
@@ -710,6 +1105,8 @@ def settings():
     )
 
 
+init_db()
+
+
 if __name__ == "__main__":
-    init_db()
-    app.run(debug=True)
+    app.run(debug=False)
